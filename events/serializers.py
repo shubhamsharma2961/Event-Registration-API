@@ -51,7 +51,7 @@ class EventSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['id', 'organizer', 'status','created_at', 'updated_at']
+        read_only_fields = ['id', 'organizer', 'status', 'is_active', 'created_at', 'updated_at']
 
     def validate(self, attrs):
         start_datetime = attrs.get(
@@ -110,6 +110,14 @@ class TicketTypeSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'event', 'created_at', 'updated_at']
 
+    def validate_price(self, value):
+        if value <= 0:
+            raise serializers.ValidationError(
+                "Ticket price must be greater than zero."
+            )
+
+        return value
+
 class RegistrationSerializer(serializers.ModelSerializer):
     attendee = UserSerializer(read_only=True)
     event = serializers.PrimaryKeyRelatedField(read_only=True)
@@ -127,6 +135,19 @@ class RegistrationSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = ["id", "attendee", "event", "status", "created_at", "updated_at"]
+
+    def validate(self, attrs):
+        event = self.context.get('event')
+        ticket_type = attrs.get('ticket_type')
+
+        if event and ticket_type:
+            if ticket_type.event_id != event.id:
+                raise serializers.ValidationError({
+                    'ticket_type':
+                        'Selected ticket type does not belong to this event.'
+                })
+
+        return attrs
 
 class PassSerializer(serializers.ModelSerializer):
     registration = RegistrationSerializer(read_only=True)
