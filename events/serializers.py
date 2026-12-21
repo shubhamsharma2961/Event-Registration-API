@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from django.utils import timezone
 from .models import Event, TicketType, User, Role, Registration, Pass, CheckIn
 
 class RoleSerializer(serializers.ModelSerializer):
@@ -52,6 +53,48 @@ class EventSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'organizer', 'status','created_at', 'updated_at']
 
+    def validate(self, attrs):
+        start_datetime = attrs.get(
+            'start_datetime',
+            getattr(self.instance, 'start_datetime', None)
+        )
+
+        end_datetime = attrs.get(
+            'end_datetime',
+            getattr(self.instance, 'end_datetime', None)
+        )
+
+        registration_deadline = attrs.get(
+            'registration_deadline',
+            getattr(self.instance, 'registration_deadline', None)
+        )
+
+        if start_datetime and end_datetime:
+            if end_datetime <= start_datetime:
+                raise serializers.ValidationError({
+                    'end_datetime': 'Event end time must be after start time.'
+                })
+
+        if start_datetime and registration_deadline:
+            if registration_deadline > start_datetime:
+                raise serializers.ValidationError({
+                    'registration_deadline':
+                        'Registration deadline cannot be after event start.'
+                })
+
+        deadline_is_being_set = (
+            self.instance is None
+            or 'registration_deadline' in attrs
+        )
+
+        if deadline_is_being_set and registration_deadline:
+            if registration_deadline <= timezone.now():
+                raise serializers.ValidationError({
+                    'registration_deadline':
+                        'Registration deadline must be in the future.'
+                })
+
+        return attrs
 class TicketTypeSerializer(serializers.ModelSerializer):
     event = serializers.PrimaryKeyRelatedField(read_only=True)
     class Meta:
