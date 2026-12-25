@@ -32,6 +32,26 @@ class UserSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = fields 
 
+class UserCreateSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, required=True, style={"input_type": "password"})
+
+    class Meta:
+        model = User
+        fields = [
+            "id",
+            "username",
+            "email",
+            "password",
+            "first_name",
+            "last_name",
+        ]
+        read_only_fields = ["id"]
+
+    def create(self, validated_data):
+        attendee_role = Role.objects.get(name="ATTENDEE", is_active=True)
+        user = User.objects.create_user(role=attendee_role, **validated_data)
+        return user
+
 class EventSerializer(serializers.ModelSerializer):
     organizer = UserSerializer(read_only=True)
     class Meta:
@@ -52,6 +72,14 @@ class EventSerializer(serializers.ModelSerializer):
             'updated_at',
         ]
         read_only_fields = ['id', 'organizer', 'status', 'is_active', 'created_at', 'updated_at']
+
+    def validate_capacity(self, value):
+        if value <= 0:
+            raise serializers.ValidationError(
+                "Event capacity must be greater than zero."
+            )
+
+        return value
 
     def validate(self, attrs):
         start_datetime = attrs.get(
