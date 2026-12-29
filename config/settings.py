@@ -91,6 +91,10 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],
+    "DEFAULT_RENDERER_CLASSES": [
+        "events.renderers.CustomJSONRenderer",
+    ],
+    "EXCEPTION_HANDLER": "events.exceptions.custom_exception_handler",
 }
 
 SIMPLE_JWT = {

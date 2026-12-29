@@ -17,7 +17,6 @@ class RoleSerializer(serializers.ModelSerializer):
 
 class UserSerializer(serializers.ModelSerializer):
     role = RoleSerializer(read_only=True)
-
     class Meta:
         model = User
         fields = [
@@ -78,7 +77,6 @@ class EventSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Event capacity must be greater than zero."
             )
-
         return value
 
     def validate(self, attrs):
@@ -121,10 +119,10 @@ class EventSerializer(serializers.ModelSerializer):
                     'registration_deadline':
                         'Registration deadline must be in the future.'
                 })
-
         return attrs
+    
 class TicketTypeSerializer(serializers.ModelSerializer):
-    event = serializers.PrimaryKeyRelatedField(read_only=True)
+    event = serializers.PrimaryKeyRelatedField(queryset = Event.objects.all())
     class Meta:
         model = TicketType
         fields = [
@@ -136,15 +134,29 @@ class TicketTypeSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
-        read_only_fields = ['id', 'event', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'is_active', 'created_at', 'updated_at']
 
     def validate_price(self, value):
         if value <= 0:
             raise serializers.ValidationError(
                 "Ticket price must be greater than zero."
             )
-
         return value
+
+    def validate(self, attrs):
+        if self.instance and self.instance.registrations.exists():
+            restricted_fields = ['price', 'pass_type']
+
+            for field in restricted_fields:
+                if field in attrs:
+                    if attrs[field] != getattr(self.instance, field):
+                        raise serializers.ValidationError({
+                            field: (
+                                f"Cannot change {field} because registrations "
+                                "already exist for this ticket type."
+                            )
+                        })
+        return attrs
 
 class RegistrationSerializer(serializers.ModelSerializer):
     attendee = UserSerializer(read_only=True)
@@ -174,7 +186,6 @@ class RegistrationSerializer(serializers.ModelSerializer):
                     'ticket_type':
                         'Selected ticket type does not belong to this event.'
                 })
-
         return attrs
 
 class PassSerializer(serializers.ModelSerializer):
