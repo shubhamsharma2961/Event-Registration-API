@@ -1,11 +1,14 @@
-from rest_framework.viewsets import ModelViewSet
+from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.exceptions import PermissionDenied
-from .models import User, Event, TicketType
-from .serializers import UserSerializer, UserCreateSerializer, EventSerializer, TicketTypeSerializer
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from .models import User, Event, TicketType, Registration, Pass
+from .serializers import UserSerializer, UserCreateSerializer, EventSerializer, TicketTypeSerializer, RegistrationSerializer, PassSerializer
 from .permissions import IsAdmin, user_has_any_role 
+from django.db import transaction
+from django.utils import timezone
+from rest_framework import status
 
 class UserViewSet(ModelViewSet):
     queryset = User.objects.select_related("role").all()
@@ -39,9 +42,7 @@ class UserViewSet(ModelViewSet):
         user = self.get_object()
         user.is_active = False
         user.save(update_fields=["is_active"])
-        return Response(
-            {"detail": "User account deactivated successfully."}
-    )
+        return Response({"detail": "User account deactivated successfully."})
 
 
 class EventViewSet(ModelViewSet):
@@ -77,12 +78,12 @@ class EventViewSet(ModelViewSet):
         elif not user_has_any_role(user, "ADMIN"):
             raise PermissionDenied("Only admins and organizers can publish events.")
         if event.status != Event.EventStatus.DRAFT:
-            return Response({"detail": "Only draft events can be published."},status=400)
+            return Response({"detail": "Only draft events can be published."},status=status.HTTP_400_BAD_REQUEST0)
 
         event.status = Event.EventStatus.PUBLISHED
         event.updated_by = user
         event.save(update_fields=["status", "updated_by", "updated_at"])
-        return Response({"detail": "Event published successfully."},status=200)
+        return Response({"detail": "Event published successfully."},status=status.HTTP_200_OK)
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -108,12 +109,12 @@ class EventViewSet(ModelViewSet):
         elif not user_has_any_role(user, "ADMIN"):
             raise PermissionDenied("Only admins and organizers can cancel events.")
         if event.status not in [Event.EventStatus.DRAFT, Event.EventStatus.PUBLISHED]:
-            return Response({"detail": "This event cannot be cancelled."}, status=400)
+            return Response({"detail": "This event cannot be cancelled."}, status=status.HTTP_400_BAD_REQUEST)
 
         event.status = Event.EventStatus.CANCELLED
         event.updated_by = user
         event.save(update_fields=["status", "updated_by", "updated_at"])
-        return Response({"detail": "Event cancelled successfully."}, status=200)
+        return Response({"detail": "Event cancelled successfully."}, status=status.HTTP_200_OK)
 
     def destroy(self, request, *args, **kwargs):
         event = self.get_object()
@@ -121,13 +122,123 @@ class EventViewSet(ModelViewSet):
         if user_has_any_role(user, "ORGANIZER"):
             if event.organizer_id != user.id:
                 raise PermissionDenied("You can only archive your own events.")
-        elif not user_has_any_role("ADMIN"):
+        elif not user_has_any_role(user, "ADMIN"):
             raise PermissionDenied("Only admins and organizers can archive events.")
 
         event.is_active = False
         event.updated_by = user
         event.save(update_fields=["is_active", "updated_by", "updated_at"])
-        return Response({"detail": "Event archived successfully."}, status=200)
+        return Response({"detail": "Event archived successfully."}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="registrations")
+    def register(self, request, pk=None):
+        user = request.user
+        event = self.get_object()
+
+        with transaction.atomic():
+            event = Event.objects.select_for_update().get(pk=event.pk)
+            if not user_has_any_role(user, "ATTENDEE"):
+                raise PermissionDenied("Only attendees can register for events.")
+            if not event.is_active:
+                raise PermissionDenied("This event is inactive.")
+            if event.status != Event.EventStatus.PUBLISHED:
+                raise PermissionDenied("Registrations are only available for published events.")
+            if event.registration_deadline <= timezone.now():
+                raise PermissionDenied("The registration deadline has passed.")
+            
+            existing_registration = Registration.objects.filter(attendee=user, event=event).first()
+            if (existing_registration and existing_registration.status == Registration.RegistrationStatus.CONFIRMED):
+                raise PermissionDenied("You are already registered for this event.")
+
+            serializer = RegistrationSerializer(
+                data=request.data,
+                context={**self.get_serializer_context(), "event": event}
+            )
+            serializer.is_valid(raise_exception=True)
+            ticket_type = serializer.validated_data["ticket_type"]
+
+            confirmed_count = Registration.objects.filter(
+                event=event, 
+                status=Registration.RegistrationStatus.CONFIRMED, 
+                is_active=True).count()
+            
+            if confirmed_count >= event.capacity:
+                raise PermissionDenied("This event has reached its registration capacity.")
+            if existing_registration:
+                existing_registration.ticket_type = ticket_type
+                existing_registration.status = Registration.RegistrationStatus.CONFIRMED
+                existing_registration.is_active = True
+                existing_registration.updated_by = user
+
+                existing_registration.save()
+                registration = existing_registration
+                response_status= status.HTTP_200_OK
+
+            else:
+                registration = serializer.save(
+                    attendee=user,
+                    event=event,
+                    status=Registration.RegistrationStatus.CONFIRMED,
+                    created_by=user,
+                    updated_by=user
+                )
+                response_status = status.HTTP_201_CREATED
+
+            event_pass, created = Pass.objects.get_or_create(
+                registration=registration,
+                defaults={
+                    "price": ticket_type.price,
+                    "created_by": user,
+                    "updated_by": user
+                }
+            )
+
+            if not created:
+                event_pass.price = ticket_type.price
+                event_pass.is_active = True
+                event_pass.updated_by = user
+                event_pass.save()
+
+            response = Response(RegistrationSerializer(registration).data, status=response_status)
+            response.api_message = ("Registration confirmed successfully.")
+            return response
+
+    @action(detail=True, methods=["post"], url_path="registrations/(?P<registration_id>[^/.]+)/cancel")
+    def cancel_registration(self, request, pk=None, registration_id=None):
+        user = request.user
+        event = self.get_object()
+
+        with transaction.atomic():
+            registration = Registration.objects.select_for_update().filter(id=registration_id, event=event).first()
+            if not registration:
+                raise NotFound("Registration not found for this event.")
+            if user_has_any_role(user, "ATTENDEE"):
+                if registration.attendee_id != user.id:
+                    raise PermissionDenied("You can only cancel your own registrations.")
+            elif user_has_any_role(user, "ORGANIZER"):
+                if event.organizer_id != user.id:
+                    raise PermissionDenied("You can only cancel registrations for your own events.")
+            elif not user_has_any_role(user, "ADMIN"):
+                raise PermissionDenied("You do not have permission to cancel this registration.")
+            
+            if registration.status != Registration.RegistrationStatus.CONFIRMED:
+                raise ValidationError("Only confirmed registrations can be cancelled.")
+            if event.status == Event.EventStatus.COMPLETED:
+                raise ValidationError("Registrations cannot be cancelled for completed events.")
+
+            registration.status = Registration.RegistrationStatus.CANCELLED
+            registration.updated_by = user
+            registration.save()
+
+            event_pass = getattr(registration, "event_pass", None)
+            if event_pass and event_pass.is_active:
+                event_pass.is_active = False
+                event_pass.updated_by = user
+                event_pass.save()
+
+        response = Response(RegistrationSerializer(registration).data, status=status.HTTP_200_OK)
+        response.api_message = "Registration cancelled successfully."
+        return response
 
 
 class TicketTypeViewSet(ModelViewSet):
@@ -189,4 +300,22 @@ class TicketTypeViewSet(ModelViewSet):
         ticket_type.updated_by = user
         ticket_type.save(update_fields=["is_active", "updated_by", "updated_at"])
 
-        return Response({"detail": "Ticket type deactivated successfully."},status=200)
+        return Response({"detail": "Ticket type deactivated successfully."},status=status.HTTP_200_OK)
+
+class PassViewSet(ReadOnlyModelViewSet):
+    serializer_class = PassSerializer
+    permission_classes = [IsAuthenticated]
+    queryset = Pass.objects.select_related("registration", "registration__attendee", "registration__event", "registration__ticket_type").all()
+
+    def get_queryset(self):
+        user = self.request.user
+        queryset = super().get_queryset()
+        if user_has_any_role(user, "ADMIN"):
+            return queryset
+        if user_has_any_role(user, "ORGANIZER"):
+            return queryset.filter(registration__event__organizer=user)
+        if user_has_any_role(user, "ATTENDEE"):
+            return queryset.filter(registration__attendee=user)
+        
+        return Pass.objects.none()
+
